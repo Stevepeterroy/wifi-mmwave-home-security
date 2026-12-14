@@ -13,8 +13,9 @@ static void enqueueRadarBytes(const uint8_t* bytes,size_t length) {
 }
 static cJSON* radarBatch() {
   cJSON* batch=cJSON_CreateArray();RadarChunk chunk;
-  for(int n=0;n<4 && radarQueue && xQueueReceive(radarQueue,&chunk,0)==pdTRUE;n++) {
+  for(int n=0;n<1 && radarQueue && xQueueReceive(radarQueue,&chunk,0)==pdTRUE;) {
     if(millis()-chunk.ms>1000){radarDropped+=chunk.length;continue;}
+    ++n;
     unsigned char encoded[685];size_t size=0;
     if(mbedtls_base64_encode(encoded,sizeof(encoded)-1,&size,chunk.bytes,chunk.length)!=0){radarDropped+=chunk.length;continue;}
     encoded[size]=0;

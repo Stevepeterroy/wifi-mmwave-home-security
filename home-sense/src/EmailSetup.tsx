@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { resolveUrl } from "./serverConfig";
-const sender = "your-sender@example.com";
+const sender = "steveproy2005@gmail.com";
 const gmail = { sender, host: "smtp.gmail.com", username: sender, port: 587, security: "starttls" };
 type Settings = { recipient: string; enabled: boolean; hasPassword: boolean; lastDelivery?: string };
 export default function EmailSetup() {

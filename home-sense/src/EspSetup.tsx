@@ -32,7 +32,7 @@ export default function EspSetup() {
   async function refresh() {
     try {
       const value: Status = await request(); setStatus(value);
-      if (!initialized.current) {setSsid(value.ssid); setHost(value.host); setOpenNetwork(!value.hasPassword); initialized.current = true;}
+      if (!initialized.current) {setSsid(value.ssid); setHost(value.host); setOpenNetwork(value.configured && !value.hasPassword); initialized.current = true;}
       setPort(current => value.ports.some(p => p.port === current) ? current : "");
     } catch (e) {setError((e as Error).message);}
   }
@@ -56,7 +56,7 @@ export default function EspSetup() {
     catch (e) {setError((e as Error).message);} finally {setBusy(false);}
   }
   return <section className="panel esp-setup" aria-labelledby="esp-setup-title">
-    <div className="esp-setup-heading"><Wifi size={23}/><div><h2 id="esp-setup-title">Set up an ESP32</h2><p className="muted">Home router today. Demo router tomorrow.</p></div></div>
+    <div className="esp-setup-heading"><Wifi size={23}/><div><h2 id="esp-setup-title">Set up ESP Wi-Fi and firmware</h2><p className="muted">Enter the Wi-Fi network first, then install firmware. USB is only used for installation; sensing data travels over Wi-Fi.</p></div></div>
     {!local ? <p>Open Haven on the server laptop at localhost to save Wi-Fi credentials and use the USB flasher. Phone and remote flashing are not enabled.</p> : <>
       <form onSubmit={save} className="esp-network-form">
         <h3>1. Wi-Fi connection</h3>
@@ -72,7 +72,7 @@ export default function EspSetup() {
       </form>
       <div className="esp-flasher">
         <h3><Usb size={18}/> 2. Install Haven firmware</h3>
-        <p>Connect an <strong>ESP32-S3 N16R8</strong> with a data-capable USB cable. Select CSI only, or combine CSI with RD-60 UART diagnostics and available radar data. This does not repair a silent PA8 output.</p>
+        <p>Connect an <strong>ESP32-S3 N16R8</strong> with a data-capable USB cable for installation. Choose Wi-Fi CSI + RD-60 mmWave for paired learning. After installation, power the ESP and radar and pair over Wi-Fi; a computer USB data connection is not needed for sensing.</p>
         <label>Firmware mode<select value={mode} onChange={e => {setMode(e.target.value as "csi_only" | "csi_radar");setConfirmed(false);}} disabled={!!running || busy}>
           <option value="csi_radar">Wi-Fi CSI + RD-60 mmWave</option><option value="csi_only">Wi-Fi CSI only (no radar GPIOs)</option>
         </select></label>

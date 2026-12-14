@@ -1,5 +1,21 @@
 # Background notification implementation
 
+## Persistent enablement — 9 December 2026
+
+Workspace signing keys are now generated privately under `data/push` and loaded
+automatically by the server, preserving explicit deployment environment settings.
+Do not rotate/delete these keys while subscriptions exist. Browser registration
+automatically restores after signed-in page load, focus and network reconnection
+when notification permission is already granted. The in-app disable control has
+been removed. Browser/OS denial still takes precedence; first-time permission
+requires an explicit user action on a supported secure origin.
+
+Configuration and cryptographic matching were verified locally. The workspace
+currently has zero registered browsers; no real push delivery has been verified.
+Restart the running server to load the saved keys, then allow notifications once
+in each browser. Keeping the server running and Away monitoring active is still
+required for background Away review alerts.
+
 The optional Web Push adapter encrypts payloads for a browser subscription. It requires server VAPID keys/contact configuration, a service worker and an explicitly subscribed browser on a supported secure origin. No device has been subscribed and no notification has been sent.
 
 Current implementation in webpush.py provides subscription validation, private SQLite storage, deduplicated per-device message queues, five bounded delivery attempts and expiration handling. It accepts recognized HTTPS browser push-provider endpoints and validates encryption key lengths. Queue outcomes distinguish pending, failed, expired and accepted_by_push_service. A push service accepting a message does not establish that the device received it, displayed it or that a person read it.

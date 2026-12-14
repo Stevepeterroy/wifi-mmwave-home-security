@@ -20,8 +20,8 @@ class RadarByteTests(unittest.TestCase):
   s.ingest('m','boot',[chunk(3)],7);self.assertEqual(s.summary('m')['sequence_gaps'],2);self.assertEqual(s.summary('m')['dropped_bytes'],7)
 
 class RadarByteHttpTests(unittest.TestCase):
- def test_authenticated_device_delivery_and_workspace_export(self):
-  import server,tempfile,threading,json,urllib.request
+ def test_wifi_exchange_survives_retired_raw_export_and_usb_connect_routes(self):
+  import server,tempfile,threading,json,urllib.request,urllib.error
   from pathlib import Path
   from unittest.mock import patch,Mock
   from http.server import ThreadingHTTPServer
@@ -31,7 +31,7 @@ class RadarByteHttpTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as tmp:
    db=Path(tmp)/'fixture.sqlite3';auth=Auth(db);cookie=auth.setup('isolated-fixture-password');keys=DeviceKeys(lambda:db);key=keys.issue('m')
    registry=Mock();registry.snapshot.return_value={};raw=RadarBytes();cfg={'activeModuleId':'m','modules':[{'id':'m'}]}
-   with patch.multiple(server,AUTH=auth,DEVICE_KEYS=keys,WIFI=WifiBridge(),NODES=registry,RADAR_BYTES=raw,CSI=CsiStreams(),PAIRED_CAPTURES=Mock()),patch.object(server,'get_config',return_value=cfg):
+   with patch.multiple(server,AUTH=auth,DEVICE_KEYS=keys,WIFI=WifiBridge(),NODES=registry,CSI=CsiStreams(),PAIRED_CAPTURES=Mock()),patch.object(server,'get_config',return_value=cfg):
     http=ThreadingHTTPServer(('127.0.0.1',0),server.Handler);threading.Thread(target=http.serve_forever,daemon=True).start()
     base='http://127.0.0.1:'+str(http.server_port)
     try:
@@ -39,5 +39,9 @@ class RadarByteHttpTests(unittest.TestCase):
      req=urllib.request.Request(base+'/api/wifi/exchange',data=json.dumps(body).encode(),headers={'Host':'127.0.0.1:8768','Authorization':'Bearer '+key,'Content-Type':'application/json'})
      self.assertEqual(json.load(urllib.request.urlopen(req))['accepted'],0)
      req=urllib.request.Request(base+'/api/radar/raw',headers={'Host':'127.0.0.1:8768','Cookie':'haven_session='+cookie})
-     exported=json.load(urllib.request.urlopen(req));self.assertEqual(exported['summary']['bytes'],3);self.assertFalse(exported['summary']['decoded'])
+     with self.assertRaises(urllib.error.HTTPError) as removed:urllib.request.urlopen(req)
+     self.assertEqual(removed.exception.code,404)
+     req=urllib.request.Request(base+'/api/connect',data=json.dumps({'port':'/dev/test','moduleId':'m'}).encode(),headers={'Host':'127.0.0.1:8768','Cookie':'haven_session='+cookie,'Content-Type':'application/json'})
+     with self.assertRaises(urllib.error.HTTPError) as removed:urllib.request.urlopen(req)
+     self.assertEqual(removed.exception.code,404)
     finally:http.shutdown();http.server_close()

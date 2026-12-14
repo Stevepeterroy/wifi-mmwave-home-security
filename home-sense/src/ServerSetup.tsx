@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Wifi } from "lucide-react";
-import { setServerUrl, getServerUrl, DEFAULT_SERVER_URL } from "./serverConfig";
+import { setServerUrl, getServerUrl, DEFAULT_SERVER_URL, normalizeServerUrl } from "./serverConfig";
 
 interface Props {
   onConfigured: () => void;
@@ -17,16 +17,18 @@ export default function ServerSetup({ onConfigured }: Props) {
     e.preventDefault();
     setError("");
     setTesting(true);
-    const cleaned = url.replace(/\/$/, "");
     try {
-      const r = await fetch(cleaned + "/api/state", { signal: AbortSignal.timeout(8000) });
+      const cleaned = normalizeServerUrl(url);
+      const r = await fetch(cleaned + "/api/auth/status", { signal: AbortSignal.timeout(8000) });
       if (!r.ok) throw new Error("Server responded with " + r.status);
+      const status = await r.json();
+      if (typeof status.enrolled !== "boolean" || typeof status.authenticated !== "boolean") throw new Error("This address is not a Haven server");
       setServerUrl(cleaned);
       onConfigured();
     } catch (err) {
       setError(
         "Could not reach the Haven server at that address.\n" +
-          "• Make sure the Cloudflare tunnel or Python server is running\n" +
+          "• Make sure the Haven HTTPS server is running\n" +
           "• Check the server URL\n" +
           "• Error: " + (err instanceof Error ? err.message : String(err)),
       );
@@ -71,7 +73,7 @@ export default function ServerSetup({ onConfigured }: Props) {
       </h1>
       <p style={{ color: "#8a9e99", fontSize: "0.9rem", textAlign: "center", marginBottom: "2rem", lineHeight: 1.5 }}>
         Enter the IP address of the Mac running your Haven Python server.
-        Both devices must be on the same WiFi network.
+        Use the same router for the phone and computer; Ethernet on the computer is supported.
       </p>
 
       <form onSubmit={handleSubmit} style={{ width: "100%", maxWidth: 360 }}>
@@ -82,7 +84,7 @@ export default function ServerSetup({ onConfigured }: Props) {
           type="url"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
-          placeholder="http://192.168.1.42:8768"
+          placeholder="https://haven.example.com"
           required
           style={{
             width: "100%",
@@ -132,7 +134,7 @@ export default function ServerSetup({ onConfigured }: Props) {
 
         <p style={{ color: "#5a7a74", fontSize: "0.78rem", textAlign: "center", marginTop: "1.5rem", lineHeight: 1.6 }}>
           To find your Mac's IP: System Settings → Wi-Fi → Details
-          {"\n"}The default server port is 8768.
+          {"\n"}Use the application server address, not the ESP device listener on port 8769.
         </p>
       </form>
     </div>

@@ -59,6 +59,7 @@ This is discovery of ESPs contacting the configured Haven server, not a router i
 
 ## Current home commissioning
 
+The ROY HOME configuration was uploaded to the ESP32-S3 on 11 October 2026. Private settings remain in the ignored `secrets.h`. The current laptop address is `192.168.1.15`; the ESP sends to its device-only HTTPS listener on port 8769, while the browser remains on `http://127.0.0.1:8768`. The generated private certificate is explicitly trusted by the ESP; no TLS verification bypass is used. The device listener serves only discovery and authenticated exchange, not the workspace pages or settings. It does not require changing the local workspace password.
 
 To launch this home configuration after stopping an existing Haven process, run `tools/run_home_wifi.sh`. Keep the laptop awake, Haven running, and both boards powered. If DHCP changes the laptop address, update the server certificate, allowed host and ESP endpoint together and upload again; a router DHCP reservation can keep the address stable. This LAN setup does not establish internet or phone access.
 

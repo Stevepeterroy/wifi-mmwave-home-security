@@ -14,6 +14,8 @@ if [[ -f data/device-tls/host.env && -f data/device-tls/server.crt && -f data/de
  source data/device-tls/host.env
  set +a
  export HAVEN_DEVICE_BIND=0.0.0.0
+ # The saved provisioning address may no longer belong to this Mac.
+ export HAVEN_LOCAL_TIME_BIND=0.0.0.0
  export HAVEN_DEVICE_TLS_CERT="$haven_dir/data/device-tls/server.crt"
  export HAVEN_DEVICE_TLS_KEY="$haven_dir/data/device-tls/server.key"
  print 'ESP Wi-Fi listener enabled.'

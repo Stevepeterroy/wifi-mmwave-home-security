@@ -47,6 +47,7 @@ class EspReader(threading.Thread):
         self.deadline = None
         self.verified = False
         self.transport = transport
+        self.scan_configured = False
 
     def handle(self, line):
         now = time.time()
@@ -84,6 +85,34 @@ class EspReader(threading.Thread):
         return "\n".join(reply)
 
     def command(self, command, expected=None, seconds=1.1):
+        # Only explicit queries/fixed-value writes are safe to repeat. A start
+        # may already have taken effect even when its reply was lost.
+        retryable = command in {
+            "mmwc version", "mmwc stop", "mmwc mode 1 2", "mmwc chirp_num 1",
+            "mmwc freq 58000 0", "mmwc range 10000 40", "mmwc veloc 3000 375",
+            "mmwc frame 200 100", "mmwc coord cart", "mmwc data 3dpoints",
+            "mmwc uart on", "mmwc report points 100",
+        }
+        attempts = 3 if expected and retryable else 1
+        for attempt in range(attempts):
+            try:
+                response = self.command_once(command, expected, seconds)
+                if expected and command.startswith("mmwc "):
+                    echoes = []
+                    for line in response.splitlines():
+                        if "[RADAR]" not in line: continue
+                        echo = line.split("[RADAR]", 1)[1]
+                        echo = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", echo)
+                        echoes.append(echo.rsplit("$", 1)[-1].strip())
+                    if command not in echoes:
+                        raise RuntimeError("Radar command echo mismatch: " + command)
+                return response
+            except RuntimeError:
+                if self.close_requested.is_set() or attempt + 1 == attempts: raise
+                self.handle("[HOST] Retrying idempotent radar command (%d/%d): %s" % (attempt+2, attempts, command))
+                self.receive(.2)
+
+    def command_once(self, command, expected=None, seconds=1.1):
         # HTTPS needs two polls for a command and its diagnostic reply.
         # Keep the existing USB timing while allowing the network round trip.
         if self.transport is not None:
@@ -108,7 +137,7 @@ class EspReader(threading.Thread):
         return response
 
     def verify(self):
-        response = self.command("mmwc version", seconds=1.3)
+        response = self.command("mmwc version", "<Success 0>", seconds=1.3)
         match = re.search(r"MMW version:([^\s]+)", response)
         if not match or "<Success 0>" not in response:
             raise RuntimeError("ESP responds, but no readable radar version reply was received.")
@@ -122,6 +151,9 @@ class EspReader(threading.Thread):
             self.command("mmwc stop", "<Success 0>")
             set_state(scan_running=False, stop_acknowledged=True, message="Scan stopped; radar acknowledged.")
         except Exception:
+            self.scan_configured = False
+            with LOCK: failure_logs = list(STATE.get("logs", []))
+            set_state(stop_error_logs=failure_logs)
             set_state(scan_running=False, stop_acknowledged=False, message="Stop reply missing. The diagnostic firmware also has a 25-second stop watchdog.")
         self.deadline = None
         self.add_frames(self.parser.flush())
@@ -132,11 +164,19 @@ class EspReader(threading.Thread):
         self.command("CONFIRM_VERSION", "confirmed")
         # UART0/PB0 provides a bounded text preview. Do not configure UART1/PA8's
         # binary baud rate here: this reader neither consumes nor decodes PA8.
-        for command in ["mmwc stop", "mmwc mode 1 2", "mmwc chirp_num 1",
-                        "mmwc freq 58000 0", "mmwc range 10000 40", "mmwc veloc 3000 375",
-                        "mmwc frame 200 100", "mmwc coord cart", "mmwc data 3dpoints",
-                        "mmwc uart on", "mmwc report points 100"]:
-            self.command(command, "<Success 0>", seconds=.8)
+        if STATE.get("stop_acknowledged") is False:
+            self.scan_configured = False
+            raise RuntimeError("Reconnect and verify the radar after an unacknowledged stop.")
+        self.command("mmwc stop", "<Success 0>")
+        if not self.scan_configured:
+            for command in ["mmwc mode 1 2", "mmwc chirp_num 1",
+                            "mmwc freq 58000 0", "mmwc range 10000 40", "mmwc veloc 3000 375",
+                            "mmwc frame 200 100", "mmwc coord cart", "mmwc data 3dpoints",
+                            "mmwc uart on"]:
+                self.command(command, "<Success 0>", seconds=.8)
+            self.scan_configured = True
+        # Refresh the finite report budget for each acquisition.
+        self.command("mmwc report points 100", "<Success 0>")
         self.parser = PreviewParser()
         set_state(frames=[], last_frame=None, message="Starting the 20-second live scan…", stop_acknowledged=None)
         self.command("CAPTURE_RESET", "[CAPTURE_RESET]", seconds=.4)
@@ -166,13 +206,7 @@ class EspReader(threading.Thread):
             set_state(connected=True, message="ESP connected; checking the radar…")
             self.command("CONTROL_MATRIX", "[CONTROL_MATRIX]", seconds=.4)
             self.command("PIN_FIX", "result=0", seconds=.4)
-            for attempt in range(3):
-                try:
-                    self.verify()
-                    break
-                except RuntimeError:
-                    if attempt == 2:
-                        raise
+            self.verify()
             set_state(message="Radar connected. Start a scan to receive fresh previews.")
             while not self.close_requested.is_set():
                 self.receive(.1)
@@ -188,6 +222,7 @@ class EspReader(threading.Thread):
                     elif job == "stop":
                         self.stop_scan()
                 except Exception as exc:
+                    self.scan_configured = False
                     if self.verified:
                         self.stop_scan()
                     set_state(message=str(exc))

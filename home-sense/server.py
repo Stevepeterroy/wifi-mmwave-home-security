@@ -1,7 +1,7 @@
 from room_geometry import validate_boundary
 """Haven local service. Reuses the verified UART diagnostic protocol, explicit local ESP setup jobs support backed-up firmware installation."""
 from database import connection
-import sys,json,sqlite3,threading,time,os,math
+import sys,json,sqlite3,threading,time,os,math,ssl
 from datetime import datetime
 from pathlib import Path
 from http.server import ThreadingHTTPServer
@@ -13,6 +13,9 @@ radar=importlib.util.module_from_spec(transport_spec)
 transport_spec.loader.exec_module(radar)
 from integrations import GoogleCalendar,GoogleTasks,Polycam
 from rules import AwayRule
+from care import CareMonitor
+CARE=CareMonitor()
+CARE_PREDICTIONS={}
 from nodes import NodeRegistry
 NODES=NodeRegistry()
 from esp_setup import EspSetup
@@ -21,6 +24,8 @@ DB=ROOT/'data'/'haven.sqlite3'; DB.parent.mkdir(exist_ok=True);DB.parent.chmod(0
 with connection(DB) as db:
  db.execute('CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
 DB.chmod(0o600)
+from configure_push import load_environment as load_push_environment
+load_push_environment(DB.parent/'push')
 from auth import Auth
 AUTH=Auth(DB)
 from syncstate import SyncStore
@@ -44,8 +49,8 @@ from activity_runtime import ActivityRuntime
 ACTIVITY_RUNTIME=ActivityRuntime(os.getenv('HAVEN_ACTIVITY_MODEL'))
 PAIRED_CAPTURES=PairedCaptures()
 CSI=CsiStreams()
-from radar_bytes import RadarBytes
-RADAR_BYTES=RadarBytes()
+from fusion_room import FusionRoomSetup
+CSI_ROOMS=FusionRoomSetup(DB.parent/'fusion-rooms.sqlite3')
 from activity_sessions import ActivitySessions
 ACTIVITY_SESSIONS=ActivitySessions(lambda:DB)
 from email_alerts import EmailAlerts
@@ -69,8 +74,11 @@ def without_deleted_scans(home):
 def save_config(v):
  if not isinstance(v,dict) or not isinstance(v.get('rooms'),list) or not isinstance(v.get('modules'),list):raise ValueError('Invalid home configuration')
  if len(v['rooms'])>100 or len(v['modules'])>100 or len(v.get('events',[]))>500:raise ValueError('Home configuration limit exceeded')
+ for field in ('houseCare','careAxisConfirmed'):
+  if field in v and type(v[field]) is not bool:raise ValueError('Care settings must be boolean')
  v=without_deleted_scans(v)
  for r in v['rooms']:
+  if 'care' in r and type(r['care']) is not bool:raise ValueError('Room care setting must be boolean')
   if any(not isinstance(r.get(k),(int,float)) or not math.isfinite(r[k]) for k in ('x','z','width','depth')) or not 0<r['width']<=100 or not 0<r['depth']<=100:raise ValueError('Room dimensions must be between 0 and 100 metres')
   validate_boundary(r)
  with connection(DB) as db:
@@ -92,12 +100,56 @@ def save_config(v):
   v={**v,'events':sorted(events.values(),key=lambda e:e['at'],reverse=True)[:200]}
   db.execute('INSERT OR REPLACE INTO config VALUES (1,?)',(json.dumps(v,allow_nan=False),))
 
+def queue_review_alerts(home,events):
+ for event in events:
+  if not event.get('newEpisode') or event.get('source')!='live':continue
+  care=event.get('category')=='care'
+  if care and not home.get('houseCare'):continue
+  if not care and not (home.get('away') and home.get('dataSource')=='live'):continue
+  EMAIL.enqueue(event)
+  prefix='care' if care else 'away'
+  title='Haven: possible fall-like movement — check required' if care else 'Haven: motion to review'
+  body=(event['room']+': possible fall-like movement. Check the person; no fall has been confirmed.') if care else (event['room']+': moving radar reflections at '+event['at']+'. Person identity is unverified.')
+  PUSH.queue(prefix+':'+event['id'],{'title':title,'body':body,'tag':prefix+'-'+event['id']})
+
+def care_predictions(home,nodes,now=None):
+ now=time.time() if now is None else now
+ if not home.get('houseCare'):CARE_PREDICTIONS.clear();return {}
+ from csi_room import scope
+ result={};care_rooms={r.get('id') for r in home.get('rooms',[]) if r.get('care')}
+ for module in home.get('modules',[]):
+  key=module['id']
+  try:
+   identity=scope(home,key);model=CSI_ROOMS.models.get(identity['id'])
+   if module.get('roomId') not in care_rooms or not model or 'custom:fall' not in model.classes:
+    CARE_PREDICTIONS.pop(key,None);continue
+   signature=(identity['id'],CSI_ROOMS.model_ids.get(identity['id']))
+   cached=CARE_PREDICTIONS.get(key)
+   if not cached or cached['signature']!=signature or not 0<=now-cached['at']<.4:
+    cached={'at':now,'signature':signature,'value':CSI_ROOMS.estimate(identity,CSI.export(key),nodes.get(key,{}))}
+    CARE_PREDICTIONS[key]=cached
+   result[key]=cached['value']
+  except (ValueError,TypeError):CARE_PREDICTIONS.pop(key,None)
+ return result
+
 def monitor():
  while True:
   try:
    home=get_config()
+   if home and home.get('houseCare') and home.get('careAxisConfirmed') and home.get('dataSource')=='live':
+    care_rooms={r.get('id') for r in home.get('rooms',[]) if r.get('care')}
+    current_nodes=NODES.snapshot()
+    for module in home.get('modules',[]):
+     node=current_nodes.get(module['id'],{})
+     if module.get('roomId') in care_rooms and node.get('transport')=='wifi' and node.get('connected') and node.get('radar_verified') and not node.get('monitoring') and not node.get('scan_error'):
+      try:NODES.set_monitoring(module['id'],True)
+      except ValueError:pass
    NODES.tick()
+   snapshots=NODES.snapshot()
+   for module in (home or {}).get('modules',[]):
+    CSI_ROOMS.observe(home,module['id'],snapshots.get(module['id'],{}),CSI.export(module['id']))
    events=NODES.evaluate(home)
+   if home:events+=CARE.evaluate(home,snapshots,{m['id']:CSI.summary(m['id']) for m in home.get('modules',[])},estimates=care_predictions(home,snapshots))
    if events:
     with connection(DB) as db:
      db.execute('BEGIN IMMEDIATE')
@@ -112,10 +164,7 @@ def monitor():
        merged[event['id']]={**event,'acknowledged':event.get('acknowledged',False) or merged.get(event['id'],{}).get('acknowledged',False)}
       current['events']=sorted(merged.values(),key=lambda e:e['at'],reverse=True)[:200]
       db.execute('UPDATE config SET value=? WHERE id=1',(json.dumps(current),))
-    if current.get('away') and current.get('dataSource')=='live':
-     for event in events:
-      if event.get('newEpisode'):EMAIL.enqueue(event)
-     for event in [e for e in events if e.get('newEpisode')]:PUSH.queue('away:'+event['id'],{'title':'Haven: motion to review','body':event['room']+': moving radar reflections at '+event['at']+'. Person identity is unverified.','tag':'away-'+event['id']})
+    queue_review_alerts(current,[e for e in events if e['id'] in merged])
   except Exception as exc:print('Live rule paused:',type(exc).__name__,flush=True)
   time.sleep(.1)
 
@@ -135,25 +184,38 @@ class Handler(radar.Handler):
   if not origin:return True
   from urllib.parse import urlparse
   parsed=urlparse(origin)
-  import ssl
   scheme='https' if isinstance(self.connection,ssl.SSLSocket) else 'http'
   return parsed.scheme==scheme and parsed.netloc==self.headers.get('Host','') and not parsed.path and not parsed.params and not parsed.query and not parsed.fragment
  def valid_host(self):
   host=self.headers.get('Host','')
   allowed={'127.0.0.1:8768','localhost:8768','localhost'}|{h.strip() for h in os.getenv('HAVEN_ALLOWED_HOSTS','').split(',') if h.strip()}
-  if host in allowed:
+  if host in allowed | getattr(self,'extra_allowed_hosts',set()):
    return True
   self.reply({'error':'This service accepts local workspace requests only'},403);return False
  def do_GET(self):
   if not self.valid_host():return
   path=self.path.split('?')[0]
-  if path=='/api/auth/status':return self.reply({'enrolled':AUTH.enrolled,'authenticated':AUTH.authenticated(self.headers.get('Cookie')),'remote':BIND not in ('127.0.0.1','localhost')})
+  if path=='/api/auth/status':return self.reply({'enrolled':AUTH.enrolled,'authenticated':AUTH.authenticated(self.headers.get('Cookie')),'remote':self.client_address[0] not in ('127.0.0.1','::1')})
   if path.startswith('/api/') and AUTH.enrolled and not AUTH.authenticated(self.headers.get('Cookie')):return self.reply({'error':'Sign in to this workspace'},401)
+  if path=='/api/mobile/events':
+   from mobile_events import alert_feed
+   return self.reply(alert_feed(get_config()))
   if path=='/api/esp/setup':
    if self.client_address[0] not in ('127.0.0.1','::1'):return self.reply({'error':'ESP setup is local-only'},403)
    if not AUTH.enrolled:return self.reply({'error':'Create a workspace sign-in first'},403)
    return self.reply(ESP_SETUP.status())
   if path=='/api/email/settings':return self.reply(EMAIL.status())
+  if path=='/api/care/status':
+   home=get_config() or {}
+   value=CARE.status(home,NODES.snapshot(),{m['id']:CSI.summary(m['id']) for m in home.get('modules',[])})
+   from csi_room import scope as care_scope
+   for sensor in value['sensors']:
+    sensor['csi_research']=CSI.summary(sensor['module_id']).get('research')
+    try:
+     model=CSI_ROOMS.models.get(care_scope(home,sensor['module_id'])['id'])
+     sensor['fall_model_enabled']=bool(model and 'custom:fall' in model.classes)
+    except (ValueError,TypeError):sensor['fall_model_enabled']=False
+   return self.reply(value)
   if path=='/api/push/status':return self.reply({'configured':WebPush().configured,'enrolled':AUTH.enrolled,'publicKey':os.getenv('HAVEN_VAPID_PUBLIC_KEY') if WebPush().configured else None,**PUSH.summary()})
   if path=='/api/models/deleted':return self.reply(MODELS.deleted_ids())
   if path=='/api/models':return self.reply(MODELS.list())
@@ -171,9 +233,14 @@ class Handler(radar.Handler):
     from wifi_transport import LINK_TIMEOUT_SECONDS
     wifi_online={module_id:bool(channel and not channel.closed and 0<=channel.now()-channel.last_seen<=LINK_TIMEOUT_SECONDS) for module_id,channel in WIFI.channels.items()}
    for module_id,node in nodes.items():node['transport_online']=wifi_online.get(module_id,False) or bool(node.get('connected'))
-   value.update(transport_online=wifi_online.get(active,False) or bool(value.get('connected')),radar_uart=RADAR_BYTES.summary(active),csi=CSI.summary(active),availableDevices=DISCOVERY.list(),nodes=nodes,ports=radar.ports(),now=time.time(),events=home.get('events',[]),syncRecords=SYNC.list(),pushStatus={'configured':WebPush().configured,'enrolled':AUTH.enrolled,**PUSH.summary()})
+   value.update(transport_online=wifi_online.get(active,False) or bool(value.get('connected')),csi=CSI.summary(active),availableDevices=DISCOVERY.list(),nodes=nodes,now=time.time(),events=home.get('events',[]),syncRecords=SYNC.list(),pushStatus={'configured':WebPush().configured,'enrolled':AUTH.enrolled,**PUSH.summary()})
    value['motionEvidence']=motion_evidence(value['csi'],value,value['now'])
    value['activityEstimate']=ACTIVITY_RUNTIME.estimate(active,value,CSI.export(active),value['now'])
+   try:
+    from csi_room import scope as csi_room_scope
+    estimate=CSI_ROOMS.estimate(csi_room_scope(home,active),CSI.export(active),value)
+    if estimate['status']!='not_trained_for_this_room':value['activityEstimate']=estimate
+   except (ValueError,TypeError):pass
    return self.reply(value)
   path=self.path.split('?')[0]
   if path=='/api/home':return self.reply(get_config())
@@ -183,14 +250,31 @@ class Handler(radar.Handler):
     if path=='/api/dataset/training-export':return self.reply(ACTIVITY_SESSIONS.bundle())
     return self.reply(ACTIVITY_SESSIONS.get(path.split('/')[-1]))
    except ValueError as exc:return self.reply({'error':str(exc)},400)
-  if path=='/api/capabilities':return self.reply({'polycam_api_configured':Polycam().configured,'google_calendar_configured':GoogleCalendar().configured,'google_tasks_configured':GoogleTasks().configured,'point_cloud':'partial console previews','human_count':False,'activity_classifier':False,'vitals':False,'fall_detection':False,'csi':any(CSI.summary(m['id'])['connected'] for m in (get_config() or {}).get('modules',[])),'csi_activity_classifier':False,'trained_fusion':False,'listen':BIND,'wifi_transport':True,'wifi_hardware_verified':any(n.get('transport')=='wifi' and n.get('radar_verified') for n in NODES.snapshot().values())})
+  if path in ('/api/csi/room','/api/csi/room/export'):
+   try:
+    home=get_config() or {};module=home.get('activeModuleId') or next((m['id'] for m in home.get('modules',[])),None)
+    return self.reply(CSI_ROOMS.export(home,module) if path.endswith('/export') else CSI_ROOMS.status(home,module,CSI.export(module),NODES.snapshot().get(module,{})))
+   except (ValueError,TypeError) as exc:return self.reply({'error':str(exc)},400)
+  if path.startswith('/api/csi/room/review/'):
+   try:
+    home=get_config() or {};module=home.get('activeModuleId') or next((m['id'] for m in home.get('modules',[])),None)
+    return self.reply(CSI_ROOMS.review_detail(home,module,path.rsplit('/',1)[-1]))
+   except (ValueError,TypeError) as exc:return self.reply({'error':str(exc)},400)
+  if path=='/api/capabilities':
+   home=get_config() or {};active=home.get('activeModuleId') or next((m['id'] for m in home.get('modules',[])),None)
+   room_model=False
+   try:
+    from csi_room import scope as csi_room_scope
+    room_model=csi_room_scope(home,active)['id'] in CSI_ROOMS.models
+   except (ValueError,TypeError):pass
+   legacy_model=ACTIVITY_RUNTIME.model
+   return self.reply({'polycam_api_configured':Polycam().configured,'google_calendar_configured':GoogleCalendar().configured,'google_tasks_configured':GoogleTasks().configured,'point_cloud':'partial console previews','human_count':False,'activity_classifier':room_model or legacy_model is not None,'vitals':False,'fall_detection':False,'experimental_care_review':True,'csi':any(CSI.summary(m['id'])['connected'] for m in home.get('modules',[])),'csi_room_setup':True,'csi_activity_classifier':bool(legacy_model and legacy_model.branch=='csi'),'trained_fusion':room_model or bool(legacy_model and legacy_model.branch=='fusion'),'listen':BIND,'wifi_transport':True,'wifi_hardware_verified':any(n.get('transport')=='wifi' and n.get('radar_verified') for n in NODES.snapshot().values())})
   if path in ('/api/polycam/captures','/api/polycam/artifacts'):
    try:
     from urllib.parse import parse_qs,urlparse
     value=Polycam().captures() if path.endswith('/captures') else Polycam().artifacts(parse_qs(urlparse(self.path).query).get('id',[''])[0])
     return self.reply(value)
    except (ValueError,RuntimeError) as exc:return self.reply({'error':str(exc)},400)
-  if path=='/api/radar/raw':return self.reply(RADAR_BYTES.export((get_config() or {}).get('activeModuleId') or next((m['id'] for m in (get_config() or {}).get('modules',[])),None)))
   if path=='/api/csi/export':
    home=get_config() or {};active=home.get('activeModuleId') or next((m['id'] for m in home.get('modules',[])),None)
    node=NODES.snapshot().get(active,{})
@@ -218,7 +302,6 @@ class Handler(radar.Handler):
   origin=self.headers.get('Origin')
   if origin and not self.origin_allowed():return self.reply({'error':'Cross-origin request rejected'},403)
   if self.path=='/api/wifi/discover':
-   import ssl
    if origin or (self.client_address[0] not in ('127.0.0.1','::1') and not isinstance(self.connection,ssl.SSLSocket)):return self.reply({'error':'Device discovery requires HTTPS'},403)
    try:
     size=int(self.headers.get('Content-Length',0))
@@ -227,7 +310,6 @@ class Handler(radar.Handler):
    except (ValueError,TypeError) as exc:return self.reply({'error':str(exc)},400)
   if self.path=='/api/wifi/exchange':
    # ESP credentials are separate from browser accounts and authorize this route only.
-   import ssl
    if self.client_address[0] not in ('127.0.0.1','::1') and not isinstance(self.connection,ssl.SSLSocket):return self.reply({'error':'ESP delivery requires HTTPS'},403)
    if origin:return self.reply({'error':'Use the dedicated ESP transport'},403)
    try:
@@ -240,7 +322,6 @@ class Handler(radar.Handler):
      if not isinstance(module_id,str) or not DEVICE_KEYS.verify(module_id,token):return self.reply({'error':'Invalid device credential'},401)
      if not any(m['id']==module_id for m in (get_config() or {}).get('modules',[])):raise ValueError('Choose a registered module')
      response=WIFI.exchange(module_id,body,NODES)
-     if 'radar_uart' in body:RADAR_BYTES.ingest(module_id,body.get('boot'),body['radar_uart'],body.get('radar_dropped_bytes',0))
      if 'csi' in body:CSI.ingest(module_id,body.get('boot'),body['csi'],body.get('csi_dropped',0))
      PAIRED_CAPTURES.observe(module_id,NODES.snapshot().get(module_id,{}),CSI.export(module_id))
      return self.reply(response)
@@ -257,10 +338,56 @@ class Handler(radar.Handler):
     elif self.path=='/api/auth/login':token=AUTH.login(body.get('password'))
     else:AUTH.logout(self.headers.get('Cookie'));token=''
     value=json.dumps({'authenticated':bool(token)}).encode();self.send_response(200)
-    cookie='haven_session='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age='+('43200' if token else '0')+('; Secure' if TLS else '')
+    cookie='haven_session='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age='+('43200' if token else '0')+('; Secure' if isinstance(self.connection,ssl.SSLSocket) else '')
     self.send_header('Set-Cookie',cookie);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(value)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(value);return
    except (ValueError,TypeError) as exc:return self.reply({'error':str(exc)},400)
   if AUTH.enrolled and not AUTH.authenticated(self.headers.get('Cookie')):return self.reply({'error':'Sign in to this workspace'},401)
+  if self.path=='/api/care/settings':
+   try:
+    size=int(self.headers.get('Content-Length',0))
+    if not 0<size<=4096:raise ValueError('Invalid care settings request')
+    body=json.loads(self.rfile.read(size))
+    if not isinstance(body,dict) or type(body.get('enabled')) is not bool or type(body.get('axisConfirmed')) is not bool or not isinstance(body.get('roomIds'),list) or len(body['roomIds'])>100 or any(not isinstance(r,str) for r in body['roomIds']):raise ValueError('Choose care mode, vertical alignment and rooms')
+    if body['enabled'] and (not body['axisConfirmed'] or not body['roomIds']):raise ValueError('Check vertical alignment and select a room before enabling care mode')
+    with connection(DB) as db:
+     db.execute('BEGIN IMMEDIATE');row=db.execute('SELECT value FROM config WHERE id=1').fetchone()
+     if not row:raise ValueError('Save your home and sensor placement first')
+     home=json.loads(row[0]);known={r.get('id') for r in home.get('rooms',[])}
+     if not set(body['roomIds'])<=known:raise ValueError('Choose registered rooms')
+     home.update(houseCare=body['enabled'],careAxisConfirmed=body['axisConfirmed'])
+     if body['enabled']:home['dataSource']='live'
+     home['rooms']=[{**r,'care':r.get('id') in body['roomIds']} for r in home['rooms']]
+     db.execute('UPDATE config SET value=? WHERE id=1',(json.dumps(home),))
+    return self.reply(home)
+   except (ValueError,TypeError) as exc:return self.reply({'error':str(exc)},400)
+  if self.path in ('/api/csi/room/start','/api/csi/room/finish','/api/csi/room/cancel','/api/csi/room/model','/api/csi/room/disable','/api/csi/room/train','/api/csi/room/enable','/api/csi/room/collect','/api/csi/room/review','/api/csi/room/rollback','/api/csi/room/sensing'):
+   try:
+    size=int(self.headers.get('Content-Length',0))
+    limit=32*1024*1024 if self.path.endswith('/model') else 4096
+    if not 0<size<=limit:raise ValueError('Invalid room capture request size')
+    body=json.loads(self.rfile.read(size))
+    if not isinstance(body,dict):raise ValueError('Expected recording metadata')
+    home=get_config() or {};module=home.get('activeModuleId') or next((m['id'] for m in home.get('modules',[])),None)
+    # Reject requests from a setup view whose active sensor changed during capture.
+    if body.get('moduleId')!=module:raise ValueError('Active sensor changed; refresh room setup')
+    if self.path.endswith('/model'):return self.reply(CSI_ROOMS.install(home,module,body.get('model')))
+    if self.path.endswith('/disable'):return self.reply(CSI_ROOMS.disable(home,module))
+    if self.path.endswith('/train'):return self.reply(CSI_ROOMS.train(home,module,body),202)
+    if self.path.endswith('/enable'):return self.reply(CSI_ROOMS.enable_trained(home,module))
+    if self.path.endswith('/collect'):return self.reply(CSI_ROOMS.collect(home,module,body))
+    if self.path.endswith('/review'):return self.reply(CSI_ROOMS.review(home,module,body))
+    if self.path.endswith('/rollback'):return self.reply(CSI_ROOMS.rollback(home,module,body))
+    if self.path.endswith('/sensing'):
+     NODES.set_monitoring(module,True)
+     return self.reply({'monitoring':True})
+    if self.path.endswith('/cancel'):return self.reply(CSI_ROOMS.cancel(module))
+    samples=CSI.export(module)
+    if self.path.endswith('/start'):
+     result=CSI_ROOMS.start(home,module,samples,body,NODES.snapshot().get(module,{}))
+     if body.get('label')=='empty-room':CSI.calibrate(module)
+     return self.reply(result)
+    return self.reply(CSI_ROOMS.finish(home,module,samples,NODES.snapshot().get(module,{})))
+   except (ValueError,TypeError) as exc:return self.reply({'error':str(exc)},400)
   if self.path in ('/api/esp/setup','/api/esp/flash'):
    if self.client_address[0] not in ('127.0.0.1','::1') or not AUTH.enrolled:return self.reply({'error':'Use signed-in local workspace ESP setup'},403)
    try:
@@ -273,11 +400,15 @@ class Handler(radar.Handler):
      return self.reply(ESP_SETUP.start(body,occupied),202)
     result=ESP_SETUP.save(body)
     if result['endpointChanged']:
+     from lan_time import load_key
+     os.environ['HAVEN_LOCAL_TIME_KEY']=load_key(ROOT/'data/device-tls/host.env')
      context=globals().get('device_tls')
      if context is not None:
       context.load_cert_chain(os.environ['HAVEN_DEVICE_TLS_CERT'],os.environ['HAVEN_DEVICE_TLS_KEY'])
       os.environ['HAVEN_ALLOWED_HOSTS']=body['host']+':8769'
      else:result['restartRequired']=True
+     clock_thread=globals().get('lan_clock_thread')
+     if not clock_thread or not clock_thread.is_alive():result['restartRequired']=True
     return self.reply(result)
    except ValueError as exc:return self.reply({'error':str(exc)},400)
    except (TypeError,OSError):return self.reply({'error':'Check the Wi-Fi settings and local toolchain. No private credentials are shown.'},400)
@@ -363,7 +494,7 @@ class Handler(radar.Handler):
     if len(parts)!=6 or parts[4]!='file':raise ValueError('Invalid model path')
     MODELS.upload(parts[3],int(parts[5]),self.rfile,length);return self.reply({'saved':True})
    except (ValueError,TypeError,KeyError) as exc:return self.reply({'error':str(exc)},400)
-  if self.path in ('/api/connect','/api/disconnect','/api/scan','/api/stop','/api/monitoring'):
+  if self.path in ('/api/disconnect','/api/scan','/api/stop','/api/monitoring'):
    origin=self.headers.get('Origin')
    if origin and not self.origin_allowed():return self.reply({'error':'Cross-origin request rejected'},403)
    try:
@@ -374,7 +505,6 @@ class Handler(radar.Handler):
     home=get_config() or {};module_id=body.get('moduleId') or home.get('activeModuleId') or next((m['id'] for m in home.get('modules',[])),None)
     if not any(m['id']==module_id for m in home.get('modules',[])):raise ValueError('Choose a registered module')
     if self.path=='/api/monitoring':NODES.set_monitoring(module_id,body.get('enabled'))
-    elif self.path=='/api/connect':NODES.connect(module_id,body.get('port'))
     else:
      NODES.control(module_id,self.path.split('/')[-1])
      if self.path=='/api/disconnect':WIFI.disconnect(module_id,pause=True)
@@ -429,35 +559,51 @@ class Handler(radar.Handler):
     if n<0 or n>1000000:raise ValueError('Configuration too large')
     save_config(json.loads(self.rfile.read(n)));return self.reply({'saved':True})
    except (ValueError,TypeError,KeyError) as exc:return self.reply({'error':str(exc)},400)
+  return self.reply({'error':'Not found'},404)
+
+class DeviceHandler(Handler):
+ protocol_version='HTTP/1.1'
+ def reply(self,value,code=200,content_type='application/json'):
+  # An error can leave a rejected request body unread. Do not reuse that socket.
+  if code>=400:self.close_connection=True
+  return super().reply(value,code,content_type)
+ def end_headers(self):
+  if self.close_connection:self.send_header('Connection','close')
+  return super().end_headers()
+ def do_GET(self):return self.reply({'error':'Device endpoint only'},404)
+ def do_POST(self):
+  if self.path not in ('/api/wifi/exchange','/api/wifi/discover'):return self.reply({'error':'Device endpoint only'},404)
   return super().do_POST()
 
 if __name__=='__main__':
  if os.getenv('HAVEN_LOCAL_TIME_KEY'):
   from lan_time import serve as serve_lan_time
-  threading.Thread(target=serve_lan_time,args=(os.environ['HAVEN_LOCAL_TIME_BIND'],os.environ['HAVEN_LOCAL_TIME_KEY']),daemon=True).start()
+  lan_clock_thread=threading.Thread(target=serve_lan_time,args=(os.getenv('HAVEN_LOCAL_TIME_BIND','0.0.0.0'),lambda:os.environ['HAVEN_LOCAL_TIME_KEY']),daemon=True)
+  lan_clock_thread.start()
  threading.Thread(target=monitor,daemon=True).start()
  threading.Thread(target=push_monitor,daemon=True).start()
  print('Haven local service: http://127.0.0.1:8768',flush=True)
  if BIND not in ('127.0.0.1','localhost') and (not AUTH.enrolled or not TLS or not os.getenv('HAVEN_ALLOWED_HOSTS')):raise SystemExit('Remote binding requires a locally enrolled password, TLS certificate/key and explicit allowed hosts')
  service=ThreadingHTTPServer((BIND,8768),Handler)
  if TLS:
-  import ssl
   context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.minimum_version=ssl.TLSVersion.TLSv1_2;context.load_cert_chain(os.environ['HAVEN_TLS_CERT'],os.environ['HAVEN_TLS_KEY']);service.socket=context.wrap_socket(service.socket,server_side=True)
  device_service=None
  if os.getenv('HAVEN_DEVICE_TLS_CERT') and os.getenv('HAVEN_DEVICE_TLS_KEY'):
-  import ssl
-  class DeviceHandler(Handler):
-   def do_GET(self):return self.reply({'error':'Device endpoint only'},404)
-   def do_POST(self):
-    if self.path not in ('/api/wifi/exchange','/api/wifi/discover'):return self.reply({'error':'Device endpoint only'},404)
-    return super().do_POST()
   from tls_server import DeviceTLSServer
   device_tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);device_tls.minimum_version=ssl.TLSVersion.TLSv1_2
   device_tls.load_cert_chain(os.environ['HAVEN_DEVICE_TLS_CERT'],os.environ['HAVEN_DEVICE_TLS_KEY'])
   device_service=DeviceTLSServer((os.getenv('HAVEN_DEVICE_BIND','127.0.0.1'),int(os.getenv('HAVEN_DEVICE_PORT','8769'))),DeviceHandler,device_tls)
   threading.Thread(target=device_service.serve_forever,daemon=True).start()
   print('Haven HTTPS device listener ready',flush=True)
+ from mobile_server import create_server as create_mobile_server
+ mobile_service=None
+ try:mobile_service=create_mobile_server(ROOT,Handler,AUTH)
+ except (OSError,ValueError,KeyError):print('Haven mobile listener unavailable; check its LAN address and certificate. Local and ESP services remain active.',flush=True)
+ if mobile_service:
+  threading.Thread(target=mobile_service.serve_forever,daemon=True).start()
+  print('Haven HTTPS mobile listener ready',flush=True)
  try:service.serve_forever()
  finally:
   if device_service:device_service.shutdown();device_service.server_close()
+  if mobile_service:mobile_service.shutdown();mobile_service.server_close()
   NODES.shutdown()

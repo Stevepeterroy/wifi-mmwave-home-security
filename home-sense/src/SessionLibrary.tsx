@@ -9,6 +9,7 @@ export const activityLabels = [
   ["standing", "Standing"],
   ["sitting", "Sitting"],
   ["lying-down", "Lying down"],
+  ["custom:fall", "Fall (custom activity)"],
 ];
 type Quality = {
   reports: number;

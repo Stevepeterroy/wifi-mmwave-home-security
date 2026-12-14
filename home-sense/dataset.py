@@ -3,7 +3,7 @@ Labels describe the operator's session annotation, never model predictions.
 """
 import argparse,json,hashlib,copy
 from pathlib import Path
-LABELS={'unlabelled','empty-room','walking','standing','sitting','lying-down'}
+LABELS={'unlabelled','empty-room','walking','standing','sitting','lying-down','custom:fall'}
 def session(capture,session_id,subject_id,label,room_id):
  if capture.get('source')!='live ESP console preview':raise ValueError('Use a live console-preview export; recorded replay cannot establish a new labelled experiment')
  if label not in LABELS:raise ValueError('Unsupported session label')

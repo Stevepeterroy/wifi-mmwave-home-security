@@ -125,11 +125,6 @@ class NodeTests(unittest.TestCase):
   nodes=NodeRegistry();a=nodes.get('a');b=nodes.get('b')
   a.set_state(connected=True,version='A');b.set_state(connected=False,version='B')
   self.assertTrue(nodes.snapshot()['a']['connected']);self.assertFalse(nodes.snapshot()['b']['connected']);self.assertIsNot(a.STATE,b.STATE)
- def test_duplicate_port_claim_is_rejected(self):
-  from nodes import NodeRegistry
-  from unittest.mock import Mock
-  nodes=NodeRegistry();a=nodes.get('a');a.WORKER=Mock();a.WORKER.is_alive.return_value=True;a.set_state(port='test-port')
-  with self.assertRaisesRegex(ValueError,'another module'):nodes.connect('b','test-port')
  def test_each_live_event_keeps_its_module_and_room(self):
   from nodes import NodeRegistry
   nodes=NodeRegistry();home={'away':True,'dataSource':'live','rooms':[{'id':'ra','name':'Living'},{'id':'rb','name':'Bedroom'}],'modules':[{'id':'a','roomId':'ra'},{'id':'b','roomId':'rb'}]}

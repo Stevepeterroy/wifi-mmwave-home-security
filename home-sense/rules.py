@@ -10,7 +10,7 @@ class AwayRule:
   now=time.time() if now is None else now
   module=next((m for m in home.get('modules',[]) if m['id']==home.get('activeModuleId')),next(iter(home.get('modules',[])),None))
   if not module:return None
-  previous=next((e for e in home.get('events',[]) if e.get('moduleId')==module['id'] and e.get('status')=='open'),None)
+  previous=next((e for e in home.get('events',[]) if e.get('moduleId')==module['id'] and e.get('status')=='open' and e.get('category')!='care'),None)
   enabled=home.get('away') and home.get('dataSource')=='live'
   if previous and (not enabled or now-previous['lastMotionEpoch']>=240):
    self.motion_times=[];self.unmapped_times=[];self.trigger_samples=[]

@@ -3,7 +3,7 @@ import json,math,struct
 from pathlib import Path
 from dataset import LABELS
 
-FEATURE_COUNTS={'radar':50,'csi':250,'fusion':300}
+FEATURE_COUNTS={'radar':50,'csi':250,'fusion':300,'room-csi':262,'room-fusion':312}
 
 def export_forest(model,branch,evaluation):
  return {'schema':'haven-target-rf-v1','domain':'reviewed Haven radar/CSI recordings',
@@ -13,12 +13,13 @@ def export_forest(model,branch,evaluation):
    'values':e.tree_.value[:,0,:].tolist()} for e in model.estimators_]}
 
 class Forest:
- def __init__(self,value):
+ def __init__(self,value,allowed_labels=None):
   if not isinstance(value,dict):raise ValueError('Expected a numeric model package')
   if value.get('schema')!='haven-target-rf-v1' or value.get('domain')!='reviewed Haven radar/CSI recordings':raise ValueError('Use a Haven target-domain model')
   self.branch=value.get('branch');self.features=value.get('feature_count');self.classes=value.get('classes');self.trees=value.get('trees')
   if self.branch not in FEATURE_COUNTS or self.features!=FEATURE_COUNTS[self.branch]:raise ValueError('Model feature format mismatch')
-  if not isinstance(self.classes,list) or not 2<=len(self.classes)<=len(LABELS)-1 or any(not isinstance(c,str) or c not in LABELS-{'unlabelled'} for c in self.classes) or len(set(self.classes))!=len(self.classes):raise ValueError('Invalid model classes')
+  allowed=LABELS-{'unlabelled'} if allowed_labels is None else set(allowed_labels)
+  if not isinstance(self.classes,list) or not 2<=len(self.classes)<=len(allowed) or any(not isinstance(c,str) or c not in allowed for c in self.classes) or len(set(self.classes))!=len(self.classes):raise ValueError('Invalid model classes')
   if not isinstance(self.trees,list) or not 1<=len(self.trees)<=250:raise ValueError('Invalid forest size')
   for tree in self.trees:
    if not isinstance(tree,dict):raise ValueError('Expected numeric tree arrays')

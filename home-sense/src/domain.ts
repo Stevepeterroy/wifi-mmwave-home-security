@@ -61,6 +61,7 @@ export type Trial = {
   timezone?: string;
 };
 export type Event = {
+  category?: "care";
   moduleId?: string;
   scanSnapshot?: {scale:number;upAxis?:"Y"|"Z";yaw?:number;files?:{name:string;size:number;sha256:string}[]};
   modelId?: string;
@@ -82,6 +83,7 @@ export type Event = {
 };
 export type Config = {
   houseCare?: boolean;
+  careAxisConfirmed?: boolean;
   profile: string;
   homeName: string;
   homeModelId?: string;

@@ -52,8 +52,9 @@ class EmailAlerts:
    self.jobs.put_nowait((c,event,test));return True
  def send(self,c,event,test):
   if c.get('username') and not c.get('password'):raise ValueError('Sender App Password is missing')
-  m=EmailMessage();m['From']=c['sender'];m['To']=c['recipient'];m['Subject']='Haven: test email' if test else 'Haven: movement detected while Away'
-  m.set_content('Your Haven email alerts are configured.' if test else f"Movement detected in {event['room']} at {event['at']}.\nMoving radar reflections require review.\n")
+  care=bool(event and event.get('category')=='care')
+  m=EmailMessage();m['From']=c['sender'];m['To']=c['recipient'];m['Subject']='Haven: test email' if test else 'Haven: possible fall-like movement — check required' if care else 'Haven: movement detected while Away'
+  m.set_content('Your Haven email alerts are configured.' if test else f"Possible fall-like movement in {event['room']} at {event['at']}.\nCheck the person. No fall has been confirmed by this prototype.\n" if care else f"Movement detected in {event['room']} at {event['at']}.\nMoving radar reflections require review.\n")
   cls=smtplib.SMTP_SSL if c['security']=='tls' else smtplib.SMTP
   options={'timeout':10}
   if c['security']=='tls':options['context']=ssl.create_default_context()

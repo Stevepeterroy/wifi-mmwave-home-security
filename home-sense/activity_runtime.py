@@ -9,6 +9,7 @@ class ActivityRuntime:
   if not path:return
   try:
    model=load(path);e=model.evaluation
+   if model.branch in ('room-csi','room-fusion'):raise ValueError('Install room models through room setup')
    if not isinstance(e,dict):raise ValueError('Target evaluation metadata required')
    groups=e.get('split_participants',{})
    if not isinstance(groups,dict):raise ValueError('Participant split metadata required')

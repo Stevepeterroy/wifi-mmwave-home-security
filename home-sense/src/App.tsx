@@ -1,15 +1,22 @@
+import RoomScaleSetup from "./RoomScaleSetup";
+import {roomScaleFit, rescalePlan} from "./roomScale";
+import NativeBackgroundSetup from "./NativeBackgroundSetup";
+import { stopNativeMonitoring } from "./backgroundMonitor";
+import { Capacitor } from "@capacitor/core";
+import { App as NativeApp } from "@capacitor/app";
+import { requestAlertPermission, showActivityAlert } from "./mobileAlerts";
+import { saveExport } from "./exportFile";
 import WifiDevices from "./WifiDevices";
 import {recentRadarMapPoints, RADAR_MAP_ECHO_SECONDS} from "./radarMapPreview";
 import {motionIndicator} from "./motionIndicator";
 import EventPlayback from "./EventPlayback";
 import { connectionCounts } from "./connectionCounts";
 import EmailSetup from "./EmailSetup";
-import EspSetup from "./EspSetup";
 import SensorNameEditor from "./SensorNameEditor";
 import { renameSensor } from "./moduleNames";
 import RouterOverlay from "./RouterOverlay";
 import { placeRouter, visibleRouter, storedRouter, updateRouter } from "./routerPlacement";
-import { resolveUrl, isAndroid, getServerUrl, setServerUrl, DEFAULT_SERVER_URL } from "./serverConfig";
+import { resolveUrl, isAndroid, getServerUrl } from "./serverConfig";
 import ServerSetup from "./ServerSetup";
 import { roomPath } from "./roomBoundary";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
@@ -33,11 +40,14 @@ import {
   Wifi,
   LogOut,
 } from "lucide-react";
-import { enableBackgroundPush, disableBackgroundPush } from "./push";
+import { enableBackgroundPush } from "./push";
 import { RoomGesture } from "./roomGesture";
 import { planViewBox, homePlanBounds, scanRooms } from "./planProjection";
 import { useScanFootprint } from "./useScanFootprint";
 import SessionLibrary from "./SessionLibrary";
+import CsiRoomSetup from "./CsiRoomSetup";
+import CareSetup from "./CareSetup";
+import EspSetup from "./EspSetup";
 import RadarDirection from "./RadarDirection";
 import RoomDrawing from "./RoomDrawing";
 import { placeModule, removeModulePlacement, scanModules, syncScanEnvelope } from "./planPlacement";
@@ -81,11 +91,9 @@ type Live = {
   message: string;
   port: string;
   transport?: "usb" | "wifi";
-  csi?: {connected:boolean;samples:number;dropped?:number;rssi?:number;channel?:number;approx_rate?:number;motion?:{status:string;remaining_seconds?:number}};
-  radar_uart?: {bytes:number;retained_bytes:number;dropped_bytes:number;sequence_gaps:number;decoded:boolean;complete_point_cloud:boolean};
+  csi?: {research?:{status:string;heart_rate_bpm:number|null;breathing_bpm:number|null;fall_like:boolean};connected:boolean;samples:number;dropped?:number;rssi?:number;channel?:number;approx_rate?:number;motion?:{status:string;remaining_seconds?:number}};
   motionEvidence?: {status:string};
   activityEstimate?: {enabled:boolean;status:string;label?:string;model_vote?:number;branch?:string};
-  ports: { port: string; name: string }[];
   frames: Frame[];
   last_frame: Frame | null;
   now: number;
@@ -113,19 +121,15 @@ async function api(path: string, body?: unknown) {
           body: JSON.stringify(path === "/api/home" ? {...(body as Config), events: (body as Config).events.map(e => ({id:e.id, acknowledged:e.acknowledged}))} : body),
         },
   );
+  if (r.status === 401) window.dispatchEvent(new Event("haven-auth-required"));
   const j = await r.json();
   if (!r.ok) throw Error(j.error || "Request failed");
   return j;
 }
-function exportFile(data: string, name: string, type = "application/json") {
-  const u = URL.createObjectURL(new Blob([data], { type })),
-    a = document.createElement("a");
-  a.href = u;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(u), 1000);
-}
 export default function App() {
+  function exportFile(data: string, name: string, type = "application/json") {
+    void saveExport(data, name, type).catch(error => setError("Could not export file: " + (error as Error).message));
+  }
   const roomGesture = useRef(new RoomGesture());
   useEffect(() => () => roomGesture.current.cancel(), []);
 
@@ -145,6 +149,7 @@ export default function App() {
       states: Record<string, number>;
     } | null>(null),
     [error, setError] = useState(""),
+    [backgroundPushMessage,setBackgroundPushMessage] = useState(""),
     [message, setMessage] = useState(""),
     [motionAlert, setMotionAlert] = useState<Event | null>(null),
     [selected, setSelected] = useState<string | null>(null),
@@ -156,7 +161,6 @@ export default function App() {
     [placing, setPlacing] = useState<string | null>(null),
     [placingRouter, setPlacingRouter] = useState(false),
     [editingSensor, setEditingSensor] = useState<string | null>(null),
-    [port, setPort] = useState(""),
     [capabilities, setCapabilities] = useState<{
       google_calendar_configured: boolean;
       google_tasks_configured: boolean;
@@ -177,7 +181,26 @@ export default function App() {
     token: string;
   } | null>(null);
   const [wifiPairing, setWifiPairing] = useState(false);
-  const [showServerSetup, setShowServerSetup] = useState(false);
+  const [showServerSetup, setShowServerSetup] = useState(isAndroid() && !getServerUrl());
+  useEffect(() => {
+    const signInAgain = () => {
+      setAuthRequired(true);
+      void stopNativeMonitoring().catch(() => {});
+    };
+    window.addEventListener('haven-auth-required', signInAgain);
+    return () => window.removeEventListener('haven-auth-required', signInAgain);
+  }, []);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const listener = NativeApp.addListener('backButton', () => {
+      if (showServerSetup) setShowServerSetup(false);
+      else if (page !== 'home') setPage('home');
+      else void NativeApp.minimizeApp();
+    });
+    return () => { void listener.then(handle => handle.remove()); };
+  }, [page, showServerSetup]);
+
   const [sessionRevision, setSessionRevision] = useState(0);
   const [sessionSaving, setSessionSaving] = useState(false);
   const [reviewLastScan, setReviewLastScan] = useState(false);
@@ -233,6 +256,21 @@ export default function App() {
     });
   }, [scan, footprint]);
   useEffect(() => setWifiKey(null), [cfg.activeModuleId, authRequired]);
+  useEffect(() => {
+    if (isAndroid() || !loaded || authRequired || !pushStatus?.configured || !pushStatus.enrolled || !authStatus?.authenticated) return;
+    let active = true, busy = false;
+    async function restore() {
+      if(busy)return;
+      busy=true;
+      try {const message=await enableBackgroundPush(false);if(active)setBackgroundPushMessage(message);}
+      catch(error){if(active)setBackgroundPushMessage((error as Error).message);}
+      finally{busy=false;}
+    }
+    void restore();
+    window.addEventListener('focus',restore);
+    window.addEventListener('online',restore);
+    return ()=>{active=false;window.removeEventListener('focus',restore);window.removeEventListener('online',restore);};
+  },[loaded,authRequired,pushStatus?.configured,pushStatus?.enrolled,authStatus?.authenticated]);
   const seenLiveEvents = useRef<Set<string> | null>(null);
   const multiTracker = useRef(new MultiTracker());
   const tracker = useRef(new Tracker()),
@@ -275,13 +313,6 @@ export default function App() {
             assets[0],
         );
         setCapabilities(caps);
-        setPort(
-          home?.modules?.find(
-            (m: Config["modules"][number]) => m.id === home?.activeModuleId,
-          )?.port ||
-            home?.modules?.[0]?.port ||
-            "",
-        );
         setLoaded(true);
       })
       .catch((e) => setError("Could not load local service: " + e.message));
@@ -300,12 +331,7 @@ export default function App() {
                     !seenLiveEvents.current.has(event.id)
                   ) {
                     setMotionAlert(event);
-                    if ("Notification" in window && Notification.permission === "granted")
-                    new Notification("Haven: movement detected", {
-                      body:
-                        event.room +
-                        ": radar reflections detected. Person identity is unverified.",
-                    });
+                    void showActivityAlert(event).catch(error => setError("Could not show alert: " + (error as Error).message));
                   }
                 }
               seenLiveEvents.current = new Set(
@@ -343,7 +369,7 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || authRequired) return;
     const t = setTimeout(
       () =>
         api("/api/home", cfg).catch((e) =>
@@ -352,7 +378,7 @@ export default function App() {
       350,
     );
     return () => clearTimeout(t);
-  }, [cfg, loaded]);
+  }, [cfg, loaded, authRequired]);
   useEffect(() => {
     if (mode !== "recorded" || !playing || !capture) return;
     const t = setInterval(
@@ -374,11 +400,6 @@ export default function App() {
   }, [page, wifiNavigationPending]);
   const module =
     cfg.modules.find((m) => m.id === cfg.activeModuleId) || cfg.modules[0];
-  useEffect(() => {
-    const available = liveAggregate?.ports?.map((item) => item.port) || [];
-    if (!available.length) { if (port) setPort(""); return; }
-    if (!available.includes(port)) setPort(available[0]);
-  }, [liveAggregate?.ports, port]);
   const live: Live | null = liveAggregate
     ? {
         ...liveAggregate,
@@ -593,6 +614,16 @@ export default function App() {
       setError("Scan uploaded, but could not set the scanned space: " + (error as Error).message);
     }
   }
+  async function calibrateRoomScale(room: Room, width: number, length: number) {
+    if (!scan) throw Error("Choose a scan first.");
+    const fit=roomScaleFit(room,width,length), nextScan={...scan,scale:scan.scale*fit.factor};
+    const nextHome=rescalePlan(configRef.current,scan,nextScan.scale);
+    await saveModel(nextScan);
+    try { await api("/api/home",nextHome); }
+    catch(error) { await saveModel(scan); throw error; }
+    setCfg(nextHome);setScan(nextScan);setModels(await listModels());
+    setMessage(`Room scale calibrated from ${width} × ${length} m measurements. Fitted walls: ${fit.fittedShort.toFixed(2)} × ${fit.fittedLong.toFixed(2)} m. Check radar placement against a measured target.`);
+  }
   async function updateScan(changes: Partial<ModelAsset>) {
     if (!scan) return;
     const next = { ...scan, ...changes };
@@ -630,7 +661,7 @@ export default function App() {
       height: number(f.get("height"), 1.2),
       yaw: number(f.get("yaw")),
       fov: 120,
-      port: String(f.get("port")),
+      port: "",
     };
     setCfg((c) => ({ ...c, modules: [...c.modules, m], activeModuleId: m.id }));
     if (scan) {
@@ -648,6 +679,7 @@ export default function App() {
     ["events", "Activity log", Activity],
     ["setup", "Setup", Settings],
   ] as const;
+  if (showServerSetup) return <ServerSetup onConfigured={() => window.location.reload()} />;
   if (authRequired || authEnrolling)
     return (
       <div className="loading">
@@ -704,6 +736,7 @@ export default function App() {
               Cancel
             </button>
           )}
+          {isAndroid() && <button type="button" onClick={async () => { await stopNativeMonitoring(); setShowServerSetup(true); }}>Change Haven server</button>}
           <p role="alert">{error}</p>
           <p className="muted small">
             {authEnrolling
@@ -719,6 +752,8 @@ export default function App() {
         <Home />
         <h1>Haven</h1>
         <p>{error || "Opening your home…"}</p>
+        {isAndroid() && <button type="button" onClick={async () => { await stopNativeMonitoring(); setShowServerSetup(true); }}>Change Haven server</button>}
+        {error && <button type="button" onClick={() => window.location.reload()}>Retry connection</button>}
       </div>
     );
   return (
@@ -802,11 +837,13 @@ export default function App() {
             </p>
           </div>
           <div className="header-actions">
+            {isAndroid() && <button type="button" onClick={async () => { await stopNativeMonitoring(); setShowServerSetup(true); }} aria-label="Change Haven server">Server</button>}
             {authStatus?.authenticated && (
               <button
                 aria-label="Sign out"
                 className="icon-btn"
                 onClick={async () => {
+                  await stopNativeMonitoring();
                   await api("/api/auth/logout", {});
                   window.location.reload();
                 }}
@@ -816,20 +853,14 @@ export default function App() {
             )}
             <button
               className="icon-btn"
-              aria-label="Enable desktop alerts"
+              aria-label="Enable activity alerts"
               onClick={async () => {
-                if (!("Notification" in window)) {
-                  setError(
-                    "Desktop notifications are unavailable in this browser.",
-                  );
-                  return;
-                }
-                const p = await Notification.requestPermission();
-                setMessage(
-                  p === "granted"
-                    ? "Desktop alerts enabled while Haven is open."
-                    : "Desktop alerts are not enabled.",
-                );
+                try {
+                  const granted = await requestAlertPermission();
+                  setMessage(granted
+                    ? "Alerts enabled while Haven is open. Background delivery is configured separately."
+                    : "Alerts are not enabled. Allow notifications in your device settings.");
+                } catch (error) { setError((error as Error).message); }
               }}
             >
               <Bell size={18} />
@@ -889,7 +920,7 @@ export default function App() {
                 <button
                   type="button"
                   style={{ background: "#4ecda4", color: "#0d1f1c", fontWeight: "bold" }}
-                  onClick={() => setShowServerSetup(true)}
+                  onClick={async () => { await stopNativeMonitoring(); setShowServerSetup(true); }}
                 >
                   Change Server
                 </button>
@@ -1438,172 +1469,24 @@ export default function App() {
                 </span>
               </section>
             ))}
-            <section className="panel">
-              <h2>Connect the ESP</h2>
-              <label>
-                Active sensor input
-                <select
-                  aria-label="Active sensor input"
-                  value={module?.id || ""}
-                  onChange={(e) => {
-                    const m = cfg.modules.find((m) => m.id === e.target.value);
-                    setCfg((c) => ({
-                      ...c,
-                      activeModuleId: m?.id,
-                      away: false,
-                    }));
-                    if (m) setPort(m.port);
-                  }}
-                >
-                  {cfg.modules.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <p>
-                For USB connections, close Arduino’s Serial Monitor first. For
-                wireless sensing, use Wi-Fi pairing below after installing the
-                configured Wi-Fi firmware on the ESP.
-              </p>
-              <label>
-                Available serial port
-                <select value={port} onChange={(e) => setPort(e.target.value)}>
-                  {!live?.ports?.length && <option value="">No USB serial ports detected</option>}
-                  {live?.ports?.map((p) => <option key={p.port} value={p.port}>{p.name} · {p.port}</option>)}
-                </select>
-              </label>
-              <div className="button-row">
-                <button
-                  className="primary"
-                  onClick={() => {
-                    setCfg((c) => ({
-                      ...c,
-                      modules: c.modules.map((m) =>
-                        m.id === module?.id ? { ...m, port } : m,
-                      ),
-                    }));
-                    api("/api/home", {
-                      ...cfg,
-                      activeModuleId: module?.id,
-                      modules: cfg.modules.map((m) =>
-                        m.id === module?.id ? { ...m, port } : m,
-                      ),
-                    })
-                      .then(() =>
-                        action("/api/connect", { port, moduleId: module?.id }),
-                      )
-                      .catch((e) => setError(e.message));
-                  }}
-                  disabled={!port || !!live?.transport_online || !!live?.connected}
-                >
-                  Connect ESP
-                </button>
-                <button
-                  onClick={() =>
-                    action("/api/disconnect", { moduleId: module?.id })
-                  }
-                >
-                  Disconnect
-                </button>
-                <button
-                  onClick={() => action("/api/scan", { moduleId: module?.id })}
-                  disabled={
-                    !live?.radar_verified ||
-                    live.scan_pending ||
-                    live.scan_running
-                  }
-                >
-                  Start 20-second scan
-                </button>
-                <button
-                  disabled={!live?.radar_verified}
-                  onClick={() =>
-                    action("/api/monitoring", {
-                      moduleId: module?.id,
-                      enabled: !live?.monitoring,
-                    })
-                  }
-                >
-                  {live?.monitoring
-                    ? "Stop monitoring"
-                    : "Start persistent monitoring"}
-                </button>
-                <button
-                  onClick={() => action("/api/stop", { moduleId: module?.id })}
-                  disabled={!live?.scan_running}
-                >
-                  Stop
-                </button>
-                <button
-                  onClick={async () => {
-                    try {
-                      exportFile(
-                        JSON.stringify(
-                          await api(
-                            "/api/export?moduleId=" +
-                              encodeURIComponent(module?.id || ""),
-                          ),
-                          null,
-                          2,
-                        ),
-                        "haven-live-capture.json",
-                      );
-                    } catch (e) {
-                      setError((e as Error).message);
-                    }
-                  }}
-                >
-                  <Download size={16} />
-                  Export live capture
-                </button>
-              </div>
-              <p role="status">{live?.message || "Service unavailable"}</p>
-              {live?.transport_online && !live?.radar_verified && <p className="muted small">ESP transport is receiving packets, but the radar has not returned a valid version. Check RD-60 power, common ground, PB0/PB1 wiring, UART DIP isolation and control UART baud before expecting map detections.</p>}
-              {live?.connected && (
-                <p className="muted small">
-                  Connection: {live.transport === "wifi" ? "Home Wi-Fi" : "USB"}
-                </p>
-              )}
-              <p className="muted small">
-                {live?.monitoring
-                  ? "Monitoring is active in the local service. Finite scans repeat, with gaps during reconfiguration."
-                  : ""}{" "}
-                {live?.scan_cycles
-                  ? `${live.scan_cycles} scan cycles started.`
-                  : ""}
-              </p>
-              <details>
-                <summary>Diagnostic log</summary>
-                <pre>{live?.logs.join("\n")}</pre>
-              </details>
-              <h3>mmWave UART1 byte stream</h3>
-              <p>{live?.radar_uart?.bytes || 0} bytes received over Wi-Fi · {live?.radar_uart?.retained_bytes || 0} bytes retained · {live?.radar_uart?.dropped_bytes || 0} device-reported dropped bytes.</p>
-              <p className="muted small">RD-60 command-UART coordinates appear in live captures after a verified scan. UART1 chunks are separate, bounded and unparsed—not a validated complete point cloud. A silent PA8 produces no bytes to forward.</p>
-              <button disabled={!live?.radar_uart?.bytes} onClick={async () => {
-                try {exportFile(JSON.stringify(await api("/api/radar/raw"),null,2),"haven-rd60-uart1-raw.json");}
-                catch(error) {setError((error as Error).message);}
-              }}>Export raw mmWave UART1</button>
-            </section>
-            <EspSetup />
             <section className="panel" id="radar-wifi-connection" tabIndex={-1} aria-labelledby="radar-wifi-heading">
               <h2 id="radar-wifi-heading">Connect over home Wi-Fi</h2>
+              <p>First enter the ESP’s Wi-Fi name and password and install its firmware in Setup. After installation, sensing data travels over Wi-Fi.</p>
+              <button onClick={()=>setPage('setup')}>Set Wi-Fi and install ESP firmware</button>
               <WifiDevices onAdd={() => setDialog("module")} request={api} sensors={cfg.modules.map(m=>({id:m.id,name:m.name}))} selectedId={module?.id} selectedConnected={!!(module && (liveAggregate?.nodes?.[module.id]?.transport_online || liveAggregate?.nodes?.[module.id]?.connected))} onSelect={id => setCfg(c => ({...c,activeModuleId:id}))} save={async id=>{await api("/api/home",{...cfg,activeModuleId:id});}} />
 
               <p>
                 {live?.connected && live.transport === "wifi"
                   ? `Connected over Wi-Fi. ${live.radar_verified ? "Radar verified." : "Verifying radar…"} ${live.csi?.connected ? "CSI readings are arriving." : "Waiting for fresh CSI readings."}`
                   : live?.csi?.connected
-                    ? "Connected over Wi-Fi in CSI-only mode. Fresh CSI readings are arriving; radar sensing remains unavailable."
+                    ? "Fresh CSI readings are arriving over Wi-Fi. Radar verification is not complete."
                   : "Power the ESP with its configured Wi-Fi firmware and keep Haven running on the same reachable network. An existing paired ESP connects automatically; use Allow reconnection in the device list if you previously chose Disconnect."}
                 {" "}To add another ESP, find an available device above and add it to the selected sensor.
               </p>
               <p className="muted small">
                 New-device pairing requires workspace sign-in. Secure pairing keys
                 are created automatically when you connect an available ESP. Keep Haven running
-                and the radar and ESP powered after removing the computer’s USB
-                cable.
+                and the radar and ESP powered from their power supply.
               </p>
               {authStatus && !authStatus.enrolled && !live?.connected && (
                 <button onClick={() => setAuthEnrolling(true)}>
@@ -1814,8 +1697,10 @@ export default function App() {
                     <option value="standing">Standing</option>
                     <option value="sitting">Sitting</option>
                     <option value="lying-down">Lying down</option>
+                    <option value="custom:fall">Fall (custom activity)</option>
                   </select>
                 </label>
+                <p className="muted small">To train the care-mode Fall class, use Setup → Learn this room with mmWave + Wi-Fi CSI. This session archive does not automatically train room models. A label does not confirm a fall. Use suitable existing observed recordings, not staged falls.</p>
                 <button
                   className="primary"
                   type="submit"
@@ -1870,7 +1755,13 @@ export default function App() {
               </p>
               <p>{live?.activityEstimate?.enabled
                 ? `Experimental activity estimate: ${live.activityEstimate.label?.replace(/-/g, " ")} · ${((live.activityEstimate.model_vote || 0) * 100).toFixed(0)}% model vote · ${live.activityEstimate.branch}. This is a sensor-window estimate, not an identified person or medical reading.`
-                : "No live activity estimate is available. A reviewed target model and continuous paired readings are required."}</p>
+                : "No live activity estimate is available. Teach and enable a room fusion model in Setup, then keep both mmWave and CSI sensing active over Wi-Fi."}</p>
+              <p>Experimental CSI heartbeat / fall sensing (RuView adaptation): {live?.csi?.research?.status.replace(/_/g, " ") || "unavailable"}.
+                {live?.csi?.connected && live.csi.research?.heart_rate_bpm != null && ` Heartbeat-band estimate: ${live.csi.research.heart_rate_bpm} BPM.`}
+                {live?.csi?.connected && live.csi.research?.breathing_bpm != null && ` Breathing-band estimate: ${live.csi.research.breathing_bpm} /min.`}
+                {live?.csi?.connected && live.csi.research?.fall_like && " Fall-like phase change: check the person; a fall is unconfirmed."}
+              </p>
+              <p className="muted small">Requires at least 20 seconds of continuous CSI at 10+ samples/s. Calibrate quiet motion first. Radio periodicity can come from interference or breathing harmonics; these are unvalidated estimates and do not identify a person's heartbeat. CSI alone does not confirm falls or send care alerts.</p>
               <p>Keep the router and sensor fixed. Leave the sensing area still for 30 seconds to calibrate motion changes.</p>
               <button disabled={!live?.csi?.connected || live.csi.motion?.status === "calibrating"} onClick={async () => {
                 try { await api("/api/csi/calibrate", {}); }
@@ -1955,19 +1846,22 @@ export default function App() {
                 <Shield />
                 <h3>Nothing to review yet.</h3>
                 <p>
-                  Enable Away mode with a connected, verified radar to record detected movement.
+                  Enable Away mode for movement review, or configure care mode in Setup for experimental fall-like movement alerts.
                 </p>
               </div>
             )}
             <p className="muted small">
-              These are motion review events, not confirmed intrusions. No detected movement does not establish that the space is empty.
+              These are review events, not confirmed intrusions or falls. No detected movement does not establish that the space is empty or that a person is safe.
             </p>
           </section>
         )}
         {page === "setup" && (
           <>
+            <EspSetup />
+            <CareSetup home={cfg} request={api} onSaved={home=>{setCfg(home);if(home.houseCare)setMode('live');}} />
+            <CsiRoomSetup moduleId={cfg.activeModuleId || cfg.modules[0]?.id} request={api} download={exportFile} />
             <EmailSetup />
-            <section className="panel">
+            {isAndroid() ? <NativeBackgroundSetup /> : <section className="panel">
               <h2>Background notifications</h2>
               <div role="status">
                 <p>
@@ -1992,35 +1886,25 @@ export default function App() {
               </div>
 
               <p>
-                Register this browser for Away review alerts. Server delivery
-                configuration, sign-in and a supported secure connection are
-                required. No delivery has been verified yet.
+                Background Away alerts stay enabled after you allow notifications once.
+                Haven automatically restores this browser’s registration when you open it or reconnect.
+                Keep the Haven server running. Browser permission, sign-in and a supported secure connection are required.
               </p>
+              {backgroundPushMessage && <p role="status">{backgroundPushMessage}</p>}
               <div className="button-row">
                 <button
                   onClick={async () => {
                     try {
-                      setMessage(await enableBackgroundPush());
+                      setBackgroundPushMessage(await enableBackgroundPush());
                     } catch (error) {
                       setError((error as Error).message);
                     }
                   }}
                 >
-                  Enable background notifications
-                </button>
-                <button
-                  onClick={async () => {
-                    try {
-                      setMessage(await disableBackgroundPush());
-                    } catch (error) {
-                      setError((error as Error).message);
-                    }
-                  }}
-                >
-                  Disable for this browser
+                  Allow notifications / restore registration
                 </button>
               </div>
-            </section>
+            </section>}
             <section className="panel">
               <div className="panel-heading">
                 <div>
@@ -2113,6 +1997,7 @@ export default function App() {
                   </label>
                 </div>
               )}
+              {scan && <RoomScaleSetup rooms={cfg.rooms.filter(r=>(r.planModelId || r.modelId)===scan.id && !r.scanEnvelope)} onApply={calibrateRoomScale}/>}
               <p className="muted small">
                 {scan
                   ? "Your imported scan supplies the map dimensions. Name rooms and place sensors on its top view below."
@@ -2186,14 +2071,6 @@ export default function App() {
                 >
                   Browse Polycam captures
                 </button>
-                <a
-                  href="https://poly.cam/docs/api"
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
-                >
-                  Polycam API documentation <ArrowUpRight size={14} />
-                </a>
               </div>
               {polyCaptures.map((c) => (
                 <div className="sensor-card" key={c.id}>
@@ -2554,8 +2431,7 @@ export default function App() {
                       {cfg.rooms.find((r) => r.id === m.roomId)?.name ||
                         "Unassigned"}
                       <br />
-                      Position: {m.x.toFixed(2)}, {m.z.toFixed(2)} m · Port:{" "}
-                      {m.port || "Not configured"}
+                      Position: {m.x.toFixed(2)}, {m.z.toFixed(2)} m
                     </p>
                     <button
                       onClick={() => {
@@ -2762,10 +2638,6 @@ export default function App() {
                       </label>
                     ))}
                   </div>
-                  <label>
-                    Serial port
-                    <input name="port" defaultValue={port} />
-                  </label>
                 </>
               )}
               <button className="primary">
@@ -2776,15 +2648,7 @@ export default function App() {
           </section>
         </div>
       )}
-      {showServerSetup && (
-        <ServerSetup
-          onConfigured={() => {
-            setShowServerSetup(false);
-            setError("");
-            window.location.reload();
-          }}
-        />
-      )}
+
     </div>
   );
 }

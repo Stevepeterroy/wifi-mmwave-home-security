@@ -91,6 +91,8 @@ class TransportTests(unittest.TestCase):
      reply={'INFO':'[INFO] ready=1 control=RX16/TX17/115200 data=RX21/1000000',
       'CONTROL_MATRIX':'[CONTROL_MATRIX]','PIN_FIX':'[PIN_FIX] result=0',
       'mmwc version':'[RADAR] MMW version:V4.130.4.2\n[RADAR] <Success 0>'}.get(command,'[RADAR] <Success 0>')
+     # The real radar echoes each received command before its reply.
+     if command.startswith('mmwc '):reply='[RADAR] uart:~$ '+command+'\n'+reply
      incoming+=(reply+'\n').encode()
     # Include a poll delay; the network path must not inherit short USB waits.
     time.sleep(.15)

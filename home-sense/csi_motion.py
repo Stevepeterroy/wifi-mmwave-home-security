@@ -43,6 +43,7 @@ class MotionDetector:
             return {'status':'needs_calibration', 'enabled':False}
         if not fresh: return {'status':'unavailable', 'enabled':False}
         now = samples[-1]['device_ms']
+        if c.get('failed'): return {'status':'calibration_failed', 'enabled':False}
         if c['threshold'] is None:
             elapsed = now-c['start']
             if elapsed < 30000: return {'status':'calibrating', 'enabled':False, 'remaining_seconds':max(0,math.ceil((30000-elapsed)/1000))}
@@ -51,7 +52,7 @@ class MotionDetector:
                 for start in range(c['start'],c['start']+30000,2000)]
             valid = [s for s in scores if s is not None]
             if len(valid) < 12:
-                self.calibrations.pop(module,None)
+                c['failed'] = True
                 return {'status':'calibration_failed', 'enabled':False}
             median = stats.median(valid); mad = stats.median(abs(s-median) for s in valid)
             c['threshold'] = max(median+6*1.4826*mad,median*1.5,0.005)

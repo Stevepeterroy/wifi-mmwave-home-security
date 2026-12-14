@@ -22,7 +22,9 @@ class NodeRegistry:
        super(ManagedReader,reader).scan()
        node.set_state(scan_cycles=node.STATE.get('scan_cycles',0)+1)
       except Exception as exc:
-       node.set_state(scan_error=str(exc));raise
+       reader.scan_configured=False
+       with node.LOCK:failure_logs=list(node.STATE.get('logs',[]))
+       node.set_state(scan_error=str(exc),scan_error_logs=failure_logs);raise
     node.EspReader=ManagedReader
    return self.nodes[node_id]
  def snapshot(self):
@@ -31,16 +33,6 @@ class NodeRegistry:
    for key,node in self.nodes.items():
     with node.LOCK:result[key]={**json.loads(json.dumps(node.STATE)),'monitoring':self.monitoring[key]}
   return result
- def connect(self,node_id,port):
-  with self.lock:
-   node=self.get(node_id)
-   if node.WORKER and node.WORKER.is_alive():raise ValueError('This module already has an open reader')
-   for other in self.nodes.values():
-    if other.WORKER and other.WORKER.is_alive() and other.STATE['port']==port:raise ValueError('This serial port is already assigned to another module')
-   if port not in [p['port'] for p in node.ports()]:raise ValueError('Select an available USB serial port')
-   self.monitoring[node_id]=False
-   node.set_state(scan_error=None,scan_cycles=0,port=port,transport='usb',message='Connecting…',frames=[],last_frame=None,status={},logs=[],version=None,connected=False,radar_verified=False,stop_acknowledged=None)
-   node.WORKER=node.EspReader(port);node.WORKER.start()
  def control(self,node_id,job):
   with self.lock:
    node=self.get(node_id)
@@ -66,7 +58,7 @@ class NodeRegistry:
    node=self.get(node_id)
    if node.WORKER and node.WORKER.is_alive():raise ValueError('This module already has an open reader; disconnect it before Wi-Fi pairing')
    self.monitoring[node_id]=False
-   node.set_state(scan_error=None,scan_cycles=0,port='wifi:'+node_id,transport='wifi',message='Wi-Fi ESP connected; verifying diagnostics…',frames=[],last_frame=None,status={},logs=[],version=None,connected=False,radar_verified=False,stop_acknowledged=None)
+   node.set_state(scan_error=None,scan_error_logs=[],stop_error_logs=[],scan_cycles=0,port='wifi:'+node_id,transport='wifi',message='Wi-Fi ESP connected; verifying diagnostics…',frames=[],last_frame=None,status={},logs=[],version=None,connected=False,radar_verified=False,stop_acknowledged=None)
    node.WORKER=node.EspReader('wifi:'+node_id,transport=channel);node.WORKER.start()
  def set_monitoring(self,node_id,enabled):
   if not isinstance(enabled,bool):raise ValueError('Monitoring must be true or false')

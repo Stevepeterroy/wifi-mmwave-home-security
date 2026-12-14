@@ -77,7 +77,7 @@ The observed job `062539ac6f644a918cbaa91cdff11578` was not stalled: the 4 MiB r
 
 The flasher now offers **Wi-Fi CSI + RD-60 mmWave** and **Wi-Fi CSI only**. Combined mode requires explicit wiring confirmation: radar PB0→ESP GPIO16, PB1→GPIO17, PA8→GPIO21, common ground and isolated kit UART DIP switches OFF. Both boards need power. CSI-only mode initializes no radar GPIOs.
 
-Combined mode forwards the existing radar command-UART diagnostics and coordinate previews through the authenticated HTTPS stream. Haven still verifies the radar version before allowing a finite scan. It also forwards bounded, unparsed UART1 byte chunks when PA8 transmits: four chunks per exchange, up to 512 bytes each, an eight-chunk device queue, expiry after one second, and the last 128 chunks retained by Haven (at most 64 KiB). Device-reported dropped-byte counts and accepted-chunk sequence gaps are separate diagnostics. Raw UART1 export is available in Sensors; it is not packet-decoded or guaranteed lossless, and no complete point-cloud claim is enabled. A physically silent PA8 remains silent despite forwarding support.
+Combined mode forwards the existing radar command-UART diagnostics and coordinate previews through the authenticated HTTPS stream. Haven still verifies the radar version before allowing a finite scan. It also forwards bounded, unparsed UART1 byte chunks when PA8 transmits: one chunk per exchange, up to 512 bytes, an eight-chunk device queue, expiry after one second, and the last 128 chunks retained by Haven (at most 64 KiB). Device-reported dropped-byte counts and accepted-chunk sequence gaps are separate diagnostics. Raw UART1 export is available in Sensors; it is not packet-decoded or guaranteed lossless, and no complete point-cloud claim is enabled. A physically silent PA8 remains silent despite forwarding support.
 
 For an additional ESP, create a separate sensor entry and enroll that ESP into it. Do not replace an existing sensor’s pairing to add a second board. Existing CSI and radar captures remain source-labelled and are not acquisition-synchronized merely because they share one HTTPS envelope.
 
@@ -86,3 +86,41 @@ For an additional ESP, create a separate sensor entry and enroll that ESP into i
 The combined build was uploaded to ESP32-S3 602ABC using job `8fff8f2e965345e8b9f1609f0f49d9ad`, after a verified 4 MiB backup. The written image hash was verified. A delayed USB command probe then received the actual `MMW version:V4.130.4.2 @1bf05415` reply, confirming the command-UART wiring. A separate unplaced sensor entry (`RD-60 + CSI · 602ABC`) was created so the existing sensor’s pairing is not replaced.
 
 A TLS listener head-of-line-blocking issue was fixed: handshakes now run in worker threads with a deadline rather than blocking socket acceptance. A silent-peer regression test passes; the live listener again responds to hostname/certificate-verified HTTPS requests. The operator must sign in after that server restart before completing the new device enrollment. A finite hardware radar scan delivered into Haven has not yet been verified for this new combined build. Do not equate its successful upload/version reply with verified binary point-cloud delivery.
+
+
+### Command delivery and repeated-scan recovery
+
+The ESP sends radar command characters 3 ms apart to reduce command-parser byte
+loss observed as a malformed radar echo (`mmwc stop` arriving as `mmstop`). A
+write failure is reported without automatically replaying a partial command.
+The 25-second scan watchdog is cancelled only after a stop success reply; a
+failed or absent stop acknowledgement keeps the watchdog active.
+
+Each reader connection configures the radar once, after version verification
+and an acknowledged stop. Later finite scans in that same connection repeat
+version confirmation, stop, the 100-report budget, capture reset and start,
+without rewriting mode/frequency/coordinate settings every cycle. A failed
+command invalidates the cached configuration. A new connection starts without
+it. This reduces repeated setup; hardware stability still requires live testing.
+
+CSI uploads contain up to six samples per poll so the 20 Hz acquisition source
+can drain despite HTTPS latency. Expired samples are discarded before counting
+the batch limit. Radar logs begin buffering only after Haven accepts the new
+boot, preventing stale startup logs during retirement of a previous session.
+USB debug output uses a separate bounded task and is not the sensing transport.
+
+Live retest on 14 December 2026 still failed at `mmwc range 10000 40`
+and did not receive a stop acknowledgement with paced commands. CSI remained
+connected at about 16.7 samples/s without drops. Pacing and configuration reuse
+have not established radar stability. The operator has been asked to inspect
+radar power and command-UART wiring before another repeated-scan test. Failed
+scan and stop replies are retained separately from the short rolling status log.
+The classroom view was restored to its pre-calibration scale and placements at
+the operator's request; do not silently reapply the measured-room scale fit.
+
+Radar acknowledgement validation now requires the radar's exact echoed command
+beside its success reply; the ESP's own `[TX]` line is not sufficient. Only the
+explicit allowlist of version query, stop and fixed-value configuration commands
+gets up to three attempts. Acquisition start is never automatically replayed,
+and a disconnect or transport failure stops retrying. Echo/retry regression
+tests pass; this does not establish that the physical command link is stable.

@@ -47,3 +47,12 @@ class MotionTests(unittest.TestCase):
         seq=samples(0,40)
         del seq[20]['sequence']
         self.assertIsNone(window_score(seq))
+
+    def test_failed_calibration_remains_visible_until_retry(self):
+        d=MotionDetector();d.start('m',samples(0,1))
+        broken=samples(50,640)
+        for i,s in enumerate(broken):s['sequence']=2*i+1
+        self.assertEqual(d.state('m',broken,True)['status'],'calibration_failed')
+        self.assertEqual(d.state('m',broken,True)['status'],'calibration_failed')
+        d.start('m',samples(40000,1))
+        self.assertEqual(d.state('m',samples(40050,640),True)['status'],'quiet')

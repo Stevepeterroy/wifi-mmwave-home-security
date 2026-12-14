@@ -1,4 +1,5 @@
 // Wi-Fi transport fork of the existing GPIO21 diagnostic. No firmware upload performed.
+#include "command_writer.h"
 #include <Arduino.h>
 #include "wifi_link.h"
 #define Serial Diag
@@ -28,6 +29,7 @@ uint32_t controlBytes = 0, deadline = 0, versionBaseline = 0;
 bool ready = false;
 String responseLine, hostLine;
 bool lineTruncated = false, versionPending = false, versionVerified = false;
+RadarStopGuard stopGuard;
 
 void receiveData(void *) {
   uint8_t buffer[2048];
@@ -139,8 +141,12 @@ void command(String command) {
     if (!versionVerified) { Serial.println("[ERROR] Start blocked: verify radar version first"); return; }
     deadline = millis() + 25000;
   }
+  stopGuard.sent(command == "mmwc stop");
   Serial.printf("[TX] %s\n", command.c_str());
-  Control.print(command); Control.print("\r\n");
+  if (!writeRadarCommand(command.c_str(), command.length(),
+      [](uint8_t value)->size_t { return Control.write(value); },
+      [](unsigned ms) { delay(ms); }))
+    Serial.println("[ERROR] Radar command UART write failed; acknowledgement required");
 }
 
 void setup() {
@@ -193,7 +199,7 @@ void loop() {
     wifiFaultSince = millis();
     deadline = 0;
     command("mmwc stop");
-    Serial.println("[ERROR] Wi-Fi logs lost or stale; reconnect before further scanning");
+    Serial.printf("[ERROR] Wi-Fi logs lost or stale; reason_flags=%lu; reconnect before further scanning\n", (unsigned long)linkFaultReasons.load());
   }
   // The stop above runs before a new boot/session. Never resume an old scan.
   if (wifiFault && millis() - wifiFaultSince >= 10000) ESP.restart();
@@ -202,6 +208,8 @@ void loop() {
     char ch = Control.read(); controlBytes++;
     if (ch == '\n' || ch == '\r') {
       if (responseLine.length()) {
+        if (stopGuard.reply(responseLine.indexOf("<Success 0>") >= 0,
+                            responseLine.indexOf("<Fail") >= 0)) deadline = 0;
         Serial.printf("[RADAR] %s%s\n",responseLine.c_str(),lineTruncated?" [LINE TRUNCATED]":"");
         responseLine = ""; lineTruncated = false;
       }

@@ -7,8 +7,12 @@ static QueueHandle_t csiQueue;
 static uint8_t csiRouter[6];
 static std::atomic<uint32_t> csiCount{0}, csiDropped{0};
 static bool csiStarted=false;
+static std::atomic<uint32_t> csiCallbacks{0}, csiWrongLength{0}, csiWrongSource{0}, csiLastLength{0};
 static void receiveCsi(void*, wifi_csi_info_t* info) {
-  if (!info || !info->buf || info->len != 128 || memcmp(info->mac,csiRouter,6)) return;
+  if (!info || !info->buf) return;
+  ++csiCallbacks; csiLastLength=info->len;
+  if(info->len != 128){++csiWrongLength;return;}
+  if(memcmp(info->mac,csiRouter,6)){++csiWrongSource;return;}
   static uint32_t lastSampleMs=0;
   uint32_t now=millis();if(now-lastSampleMs<50)return;lastSampleMs=now;
   CsiSample sample={};sample.sequence=++csiCount;sample.ms=now;
@@ -31,12 +35,15 @@ static void startCsi() {
   ping.target_addr.type=ESP_IPADDR_TYPE_V4;ping.target_addr.u_addr.ip4.addr=ip.gw.addr;
   esp_ping_callbacks_t callbacks={};esp_ping_handle_t handle;
   if(esp_ping_new_session(&ping,&callbacks,&handle)==ESP_OK)esp_ping_start(handle);
-  csiStarted=true;::Serial.println("[CSI] Router LLTF acquisition enabled, 20 Hz ping stimulus");
+  csiStarted=true;wifiDebugf("[CSI] Router LLTF acquisition enabled, 20 Hz ping stimulus");
 }
 static cJSON* csiBatch() {
   cJSON* batch=cJSON_CreateArray();CsiSample sample;
-  for(int n=0;n<16 && csiQueue && xQueueReceive(csiQueue,&sample,0)==pdTRUE;n++) {
+  // Allow for HTTPS round-trip time as well as the 100 ms polling pause.
+  // Six samples keep the 20 Hz source draining without unbounded posts.
+  for(int n=0;n<6 && csiQueue && xQueueReceive(csiQueue,&sample,0)==pdTRUE;) {
     if(millis()-sample.ms>1000){++csiDropped;continue;}
+    ++n;
     cJSON* item=cJSON_CreateObject();cJSON_AddNumberToObject(item,"sequence",sample.sequence);
     cJSON_AddNumberToObject(item,"device_ms",sample.ms);cJSON_AddNumberToObject(item,"age_ms",millis()-sample.ms);
     cJSON_AddNumberToObject(item,"rssi",sample.rssi);cJSON_AddNumberToObject(item,"channel",sample.channel);

@@ -14,11 +14,12 @@ async function request(path: string, body?: unknown) {
   if (!response.ok) throw Error(value.error || "Notification setup failed");
   return value;
 }
-export async function enableBackgroundPush() {
+export async function enableBackgroundPush(interactive = true) {
   if (
     !window.isSecureContext ||
     !("serviceWorker" in navigator) ||
     !("PushManager" in window)
+    || !("Notification" in window)
   )
     throw Error(
       "This browser needs supported push notifications and a secure connection.",
@@ -30,9 +31,12 @@ export async function enableBackgroundPush() {
     throw Error(
       "Create a workspace password before enabling background delivery.",
     );
-  const permission = await Notification.requestPermission();
+  const permission = Notification.permission === 'default' && interactive
+    ? await Notification.requestPermission() : Notification.permission;
   if (permission !== "granted")
-    throw Error("Notification permission was not granted.");
+    throw Error(permission === 'denied'
+      ? 'Notifications are blocked. Allow them in this browser’s site settings.'
+      : 'Allow notifications once to enable automatic background registration.');
   const registration =
     await navigator.serviceWorker.register("/push-worker.js");
   await navigator.serviceWorker.ready;
@@ -48,14 +52,5 @@ export async function enableBackgroundPush() {
       applicationServerKey: key,
     }));
   await request("/api/push/subscribe", subscription.toJSON());
-  return "This browser’s subscription is saved. Actual delivery has not been verified.";
-}
-export async function disableBackgroundPush() {
-  const registration = await navigator.serviceWorker.getRegistration("/");
-  const subscription = await registration?.pushManager.getSubscription();
-  if (subscription) {
-    await request("/api/push/unsubscribe", { endpoint: subscription.endpoint });
-    await subscription.unsubscribe();
-  }
-  return "Background notifications disabled for this browser.";
+  return "Background notifications enabled for this browser. Registration restores automatically when Haven opens. Device delivery remains unverified.";
 }

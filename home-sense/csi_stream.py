@@ -2,8 +2,9 @@
 import threading,time,math
 from collections import deque
 from csi_motion import MotionDetector
+from csi_vitals import analyze
 class CsiStreams:
- def __init__(self):self.lock=threading.RLock();self.streams={};self.motion=MotionDetector()
+ def __init__(self):self.lock=threading.RLock();self.streams={};self.motion=MotionDetector();self.vitals_cache={}
  def calibrate(self,module):
   with self.lock:self.motion.start(module,list(self.streams.get(module,{}).get('samples',[])))
  def ingest(self,module,boot,samples,dropped=0):
@@ -31,6 +32,10 @@ class CsiStreams:
    if not s or not s['samples']:return {'connected':False,'samples':0,'detection_enabled':False}
    samples=list(s['samples']);last=samples[-1];span=samples[-1]['received_at']-samples[0]['received_at']
    fresh=time.time()-last['received_at']<3;motion=self.motion.state(module,samples,fresh)
-   return {'connected':fresh,'samples':s['received'],'retained':len(samples),'dropped':s['dropped'],'rssi':last['rssi'],'channel':last['channel'],'approx_rate':(len(samples)-1)/span if span>0 else 0,'detection_enabled':motion['enabled'],'motion':motion}
+   key=(last['boot'],last['sequence']//20,fresh,motion.get('status'))
+   cached=self.vitals_cache.get(module)
+   if not cached or cached[0]!=key:
+    cached=(key,analyze(samples,fresh,motion));self.vitals_cache[module]=cached
+   return {'research':cached[1],'connected':fresh,'samples':s['received'],'retained':len(samples),'dropped':s['dropped'],'rssi':last['rssi'],'channel':last['channel'],'approx_rate':(len(samples)-1)/span if span>0 else 0,'detection_enabled':motion['enabled'],'motion':motion}
  def export(self,module):
   with self.lock:return list(self.streams.get(module,{}).get('samples',[]))
